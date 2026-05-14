@@ -1,60 +1,112 @@
 # Architecture
 
-## Components
+## Two Binary System
 
-### 1. Wrapper (`doki-proot-main.c`)
+Doki-Proot is split into two separate binaries:
 
-The 14KB wrapper binary that:
-- Forks into daemon mode
-- Creates PID file
-- Sets up signal handlers
-- Listens on Unix socket for JSON commands
+| Binary | Size | Purpose |
+|--------|------|---------|
+| `doki-proot` | 14 KB | Thin wrapper — daemon mode or direct exec |
+| `proot` | 1.2 MB | Full PRoot fork — syscall interception, ptrace, path translation |
 
-### 2. Daemon (`daemon.c`)
+They are NOT the same binary. `doki-proot` calls `proot` via `execvp()`.
 
-Main event loop that:
-- Accepts JSON commands via Unix socket
-- Parses commands: exec, health, config, shutdown, subscribe, unsubscribe
-- Enforces 30-second request timeout
-- Forwards SIGINT/SIGTERM to tracees
+## How Doki Connects
 
-### 3. JSON IPC Protocol
-
-Commands are JSON objects sent over Unix socket:
-
-```json
-// exec command
-{"action":"exec","path":"/bin/sh","argv":["-c","echo hello"],"env":["HOME=/root"]}
-
-// health check
-{"action":"health"}
-
-// shutdown
-{"action":"shutdown"}
-
-// subscribe
-{"action":"subscribe","events":["exit","signal"]}
+```
+doki run alpine sh
+  → dokid (API server)
+    → runtime.Create()
+      → proot.Manager.Exec()
+        → exec.Command("doki-proot", "-r", rootfs, "-b", "/proc", ...)
+          → doki-proot receives args
+            → execvp("proot", ["-r", rootfs, "-b", "/proc", ...])
+              → proot does the actual syscall interception
 ```
 
-### 4. PRoot Core (`proot/src/`)
+**Doki never communicates with proot via socket.** It runs `doki-proot` as a child process with proot-style arguments. The wrapper then calls `execvp("proot", ...)` to execute the real proot binary.
 
-The full PRoot source tree with customizations:
+## doki-proot Modes
 
-| Directory | Purpose |
-|:---------|:--------|
-| `syscall/` | Syscall translation, seccomp filtering, sysnums |
-| `ptrace/` | Ptrace request handling, register management |
-| `tracee/` | Tracee state, memory operations, events |
-| `path/` | Path canonicalization, binding translation |
-| `loader/` | ELF loader with assembly stubs |
-| `extension/` | fake_id0, hidden_files, port_switch, sysvipc |
+### Direct Mode (default, used by Doki)
 
-## Memory Layout
+When run with arguments (like `-r rootfs -b /proc`), doki-proot acts as a transparent pass-through:
 
-Each tracee (tracked process) maintains:
-- 4 register copies: CURRENT, ORIGINAL, MODIFIED, ORIGINAL_SECCOMP_REWRITE
-- ~864 bytes per register copy
-- Memory regions mapped via mmap
+```c
+// doki-proot-main.c line 526-542
+execvp("proot", proot_argv);           // try PATH
+execv("/data/data/com.termux/files/usr/bin/proot", proot_argv);  // fallback
+```
+
+### Daemon Mode (`--daemon`)
+
+When run with `--daemon`, doki-proot listens on a Unix socket for JSON IPC:
+
+```bash
+doki-proot --daemon --socket /tmp/doki-proot.sock
+```
+
+The daemon handles:
+- `exec` — fork + exec proot, stream stdout/stderr back via JSON
+- `health` — return PID and status
+- `config` — store hidden_files, port_map settings
+- `shutdown` — graceful shutdown
+
+```json
+{"type":"exec","id":"c1","cmd":["/bin/sh","-c","echo hello"],"env":["HOME=/root"]}
+{"type":"health"}
+{"type":"shutdown"}
+```
+
+## proot Binary (the fork)
+
+The `proot` binary (1.2 MB) is the full PRoot source tree with Doki-specific modifications:
+
+| Component | File | Purpose |
+|:----------|:-----|:--------|
+| Syscall translation | `syscall/enter.c`, `exit.c` | Translates syscalls between host and guest |
+| Seccomp filter | `syscall/seccomp.c` | Blocks dangerous syscalls (DENY 30+, ALLOW after DENY) |
+| Ptrace handling | `ptrace/ptrace.c` | 34+ ptrace request types, 32-on-64 conversion |
+| Memory ops | `tracee/mem.c` | process_vm_readv/writev with ptrace fallback |
+| Path canonicalization | `path/canon.c` | Symlink resolution with TOCTOU guard |
+| Bind mounts | `path/binding.c` | Path translation between host and guest |
+| ELF loader | `loader/loader.c` | Position-independent loader with assembly stubs |
+| fake_id0 | `extension/fake_id0/` | Root emulation (chown, chmod, etc.) |
+| link2symlink | `extension/link2symlink/` | Hardlink-to-symlink conversion |
+| hidden_files | `extension/hidden_files/` | .wh. whiteout handling |
+| port_switch | `extension/port_switch/` | TCP/UDP port forwarding |
+| sysvipc | `extension/sysvipc/` | Shared memory, semaphores, message queues |
+
+## Where Each Binary Lives
+
+```
+$PREFIX/bin/
+├── doki              (6.6 MB) — CLI
+├── dokid             (8.7 MB) — Daemon
+├── doki-compose      (7.4 MB) — Compose
+├── doki-init         (2.9 MB) — PID 1 (Go)
+├── doki-init-rust    (413 KB) — PID 1 (Rust)
+├── doki-proot        (14 KB)  — Wrapper
+└── proot             (1.2 MB) — PRoot fork
+```
+
+`doki-proot` looks for `proot` in:
+1. Same directory as itself
+2. PATH (`/data/data/com.termux/files/usr/bin/proot`)
+3. System proot (`/usr/bin/proot`)
+
+## Security Fixes in proot (not in upstream)
+
+| Fix | File | Description |
+|:-----|:-----|:-----------|
+| SECCOMP_RET_ALLOW | `syscall/seccomp.c` | Forward compat with new Linux syscalls |
+| TOCTOU guard | `path/canon.c` | Symlink race condition prevention |
+| VLA limit 64KB | `extension/hidden_files` | Stack overflow prevention |
+| fake_id0 brace fix | `extension/fake_id0/helper_functions.c` | GID emulation corrected |
+| link2symlink UB | `extension/link2symlink` | Undefined behavior on long paths |
+| sysvipc 64MB | `extension/sysvipc/sysvipc_shm.c` | Shared memory limit (was 400KB) |
+| 20+ modern syscalls | `syscall/sysnums.list` | io_uring, pidfd, landlock, etc. |
+| 7 new ptrace requests | `ptrace/ptrace.c` | GET_SYSCALL_INFO, SEIZE, etc. |
 
 ## Signal Handling
 
@@ -62,9 +114,9 @@ Each tracee (tracked process) maintains:
 - SIGINT/SIGTERM forwarded to tracees for proper cleanup
 - SIGHUP triggers container restart if configured
 
-## Security
+## Memory Layout
 
-- Buffer overflow protection: rejects JSON payloads > 1MB
-- Seccomp filter: DENY 30+ dangerous syscalls, ALLOW after DENY
-- Path traversal: canonicalization with bounds checking
-- Hidden files: .wh. prefix and .wh..wh..opq handling
+Each tracee (tracked process) maintains:
+- 4 register copies: CURRENT, ORIGINAL, MODIFIED, ORIGINAL_SECCOMP_REWRITE
+- ~864 bytes per register copy
+- Memory regions mapped via mmap
