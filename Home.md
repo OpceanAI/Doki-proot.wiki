@@ -8,7 +8,8 @@ Doki-Proot is a fork of PRoot with JSON IPC daemon mode, designed specifically f
 |:-----|:------------|
 | [Home](Home) | This page |
 | [Installation](Installation) | Building and installing doki-proot |
-| [Architecture](Architecture) | Daemon mode, JSON IPC protocol, memory layout |
+| [Architecture](Architecture) | Two-binary system, how Doki connects, security fixes |
+| [Platform Compatibility](Platform-Compatibility) | ARM64 vs ARMv7 features, binaries, performance |
 | [Release Notes](Release-Notes) | Changelog and version history |
 
 ## Overview
